@@ -81,15 +81,57 @@ def run_sam3(sam_predictor, img, boxes):
     # switch bgr to rgb 
     img = img[:, :, ::-1].copy()
     img = Image.fromarray(img.astype('uint8'), 'RGB')
-    inference_state = sam_predictor.set_image(img)
-    # Prompt the model with text
-    output = sam_predictor.set_text_prompt(state=inference_state, prompt="person")
+    
+    if boxes is None or len(boxes) == 0:
+        return np.empty((0, img.height, img.width), dtype=np.float32), np.empty((0,), dtype=np.float32)
 
-    # Get the masks, bounding boxes, and scores
-    masks, boxes, scores = output["masks"], output["boxes"], output["scores"]
-    score_threshold = 0.5
-    confident_idx = scores > score_threshold
-    masks = masks[confident_idx].float().squeeze(1).cpu().numpy()
-    scores = scores[confident_idx].cpu().numpy()
-
-    return masks, scores
+    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        inference_state = sam_predictor.set_image(img)
+        # Prompt the model with text (since set_box_prompt is not available in some versions)
+        output = sam_predictor.set_text_prompt(state=inference_state, prompt="person")
+    
+    # Get the detections from SAM3
+    det_masks, det_boxes, det_scores = output["masks"], output["boxes"], output["scores"]
+    det_masks = det_masks.float().squeeze(1).cpu().numpy()
+    det_boxes = det_boxes.cpu().numpy()
+    det_scores = det_scores.float().cpu().numpy()
+    
+    # Match input boxes to SAM3 detections using IoU to ensure 1-to-1 count
+    matched_masks = []
+    matched_scores = []
+    
+    h, w = img.height, img.width
+    
+    for box in boxes:
+        best_iou = 0
+        best_idx = -1
+        
+        for j, dbox in enumerate(det_boxes):
+            # Calculate IoU
+            ix1 = max(box[0], dbox[0])
+            iy1 = max(box[1], dbox[1])
+            ix2 = min(box[2], dbox[2])
+            iy2 = min(box[3], dbox[3])
+            
+            iw = max(0, ix2 - ix1)
+            ih = max(0, iy2 - iy1)
+            inter = iw * ih
+            
+            area1 = (box[2] - box[0]) * (box[3] - box[1])
+            area2 = (dbox[2] - dbox[0]) * (dbox[3] - dbox[1])
+            union = area1 + area2 - inter
+            
+            iou = inter / union if union > 0 else 0
+            if iou > best_iou:
+                best_iou = iou
+                best_idx = j
+                
+        if best_idx != -1 and best_iou > 0.3:
+            matched_masks.append(det_masks[best_idx])
+            matched_scores.append(det_scores[best_idx])
+        else:
+            # Fallback: empty mask if no match
+            matched_masks.append(np.zeros((h, w), dtype=np.float32))
+            matched_scores.append(0.0)
+            
+    return np.stack(matched_masks), np.array(matched_scores)

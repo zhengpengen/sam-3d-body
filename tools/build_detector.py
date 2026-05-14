@@ -9,8 +9,9 @@ from PIL import Image
 
 
 class HumanDetector:
-    def __init__(self, name="vitdet", device="cuda", **kwargs):
+    def __init__(self, name="vitdet", device="cuda", prompt="person", **kwargs):
         self.device = device
+        self.prompt = prompt
 
         if name == "vitdet":
             print("########### Using human detector: ViTDet...")
@@ -31,19 +32,29 @@ class HumanDetector:
         else:
             raise NotImplementedError
         
+    _sam3_debug_frame_counter = 0
+
     def sam3_run(self, img, det_cat_id: int = 0, bbox_thr: float = 0.5, **kwargs):
         # switch bgr to rgb 
         img = img[:, :, ::-1].copy()
+        
         img = Image.fromarray(img.astype('uint8'), 'RGB')
-        inference_state = self.processor.set_image(img)
-        # Prompt the model with text
-        output = self.processor.set_text_prompt(state=inference_state, prompt="person")
+        # Recreate processor each frame to avoid stale internal state
+        from sam3.model.sam3_image_processor import Sam3Processor
+        processor = Sam3Processor(self.detector, confidence_threshold=bbox_thr)
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            inference_state = processor.set_image(img)
+            # Prompt the model with text
+            output = processor.set_text_prompt(state=inference_state, prompt=self.prompt)
 
         # Get the masks, bounding boxes, and scores
         masks, boxes, scores = output["masks"], output["boxes"], output["scores"]
         
         confident_idx = scores > bbox_thr
         boxes = boxes[confident_idx].cpu().numpy()
+        
+        if len(boxes) == 0:
+            return np.empty((0, 4), dtype=np.float64)
         
         # resize the box with a scale factor 1.2
         scale = 1.2
@@ -63,6 +74,14 @@ class HumanDetector:
 
     def run_human_detection(self, img, **kwargs):
         return self.detector_func(self.detector, img, **kwargs)
+
+    def detect(self, img, **kwargs):
+        """Generic alias for run_human_detection to support other objects like scooters/bikes."""
+        return self.run_human_detection(img, **kwargs)
+
+    def __call__(self, img, **kwargs):
+        """Allows calling the detector object directly."""
+        return self.detect(img, **kwargs)
 
 
 def load_detectron2_vitdet(path=""):
