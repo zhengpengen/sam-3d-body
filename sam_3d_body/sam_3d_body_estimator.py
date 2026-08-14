@@ -72,6 +72,9 @@ class SAM3DBodyEstimator:
         nms_thr: float = 0.3,
         use_mask: bool = False,
         inference_type: str = "full",
+        raw_box_validator=None,
+        detector_kwargs=None,
+        output_fields=None,
     ):
         """
         Perform model prediction in top-down format: assuming input is a full image.
@@ -82,7 +85,8 @@ class SAM3DBodyEstimator:
             masks: Optional pre-computed masks (numpy array). If provided, SAM2 will be skipped.
             det_cat_id: Detection category ID
             bbox_thr: Bounding box threshold
-            nms_thr: NMS threshold
+            nms_thr: Compatibility argument for non-SAM3 detectors. The SAM3
+                path does not perform box-IoU NMS.
             inference_type:
                 - full: full-body inference with both body and hand decoders
                 - body: inference with body decoder only (still full-body output)
@@ -94,7 +98,6 @@ class SAM3DBodyEstimator:
         self.image_embeddings = None
         self.output = None
         self.prev_prompt = []
-        torch.cuda.empty_cache()
 
         if type(img) == str:
             img = load_image(img, backend="cv2", image_format="bgr")
@@ -102,11 +105,13 @@ class SAM3DBodyEstimator:
         else:
             image_format = "rgb"
         height, width = img.shape[:2]
+        detector_ran = False
 
         if bboxes is not None:
             boxes = bboxes.reshape(-1, 4)
             self.is_crop = True
         elif self.detector is not None:
+            detector_ran = True
             if image_format == "rgb":
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                 image_format = "bgr"
@@ -116,6 +121,8 @@ class SAM3DBodyEstimator:
                 bbox_thr=bbox_thr,
                 nms_thr=nms_thr,
                 default_to_full_image=False,
+                raw_box_validator=raw_box_validator,
+                **(detector_kwargs or {}),
             )
             self.is_crop = True
         else:
@@ -185,33 +192,60 @@ class SAM3DBodyEstimator:
             pose_output = outputs
 
         out = pose_output["mhr"]
+        if output_fields is not None:
+            output_fields = set(output_fields)
+            always_needed = {"pred_keypoints_2d", "pred_keypoints_3d", "global_rot"}
+            missing = always_needed - output_fields
+            if missing:
+                raise ValueError(
+                    "output_fields must contain the pipeline-required fields: "
+                    + ", ".join(sorted(missing))
+                )
+            out = {key: out[key] for key in output_fields}
         out = recursive_to(out, "cpu")
         out = recursive_to(out, "numpy")
         all_out = []
         for idx in range(batch["img"].shape[1]):
-            all_out.append(
-                {
-                    "bbox": batch["bbox"][0, idx].cpu().numpy(),
-                    "focal_length": out["focal_length"][idx],
-                    "pred_keypoints_3d": out["pred_keypoints_3d"][idx],
-                    "pred_keypoints_2d": out["pred_keypoints_2d"][idx],
-                    "pred_vertices": out["pred_vertices"][idx],
-                    "pred_cam_t": out["pred_cam_t"][idx],
-                    "pred_pose_raw": out["pred_pose_raw"][idx],
-                    "global_rot": out["global_rot"][idx],
-                    "body_pose_params": out["body_pose"][idx],
-                    "hand_pose_params": out["hand"][idx],
-                    "scale_params": out["scale"][idx],
-                    "shape_params": out["shape"][idx],
-                    "expr_params": out["face"][idx],
-                    "mask": masks[idx] if masks is not None else None,
-                    "pred_joint_coords": out["pred_joint_coords"][idx],
-                    "pred_global_rots": out["joint_global_rots"][idx],
-                    "mhr_model_params": out["mhr_model_params"][idx],
-                }
-            )
+            detector_metadata = None
+            if detector_ran:
+                metadata = getattr(self.detector, "last_detection_metadata", [])
+                if idx < len(metadata):
+                    detector_metadata = metadata[idx]
+            if output_fields is not None:
+                all_out.append(
+                    {
+                        "bbox": batch["bbox"][0, idx].cpu().numpy(),
+                        "pred_keypoints_3d": out["pred_keypoints_3d"][idx],
+                        "pred_keypoints_2d": out["pred_keypoints_2d"][idx],
+                        "global_rot": out["global_rot"][idx],
+                        "detector_metadata": detector_metadata,
+                    }
+                )
+            else:
+                all_out.append(
+                    {
+                        "bbox": batch["bbox"][0, idx].cpu().numpy(),
+                        "focal_length": out["focal_length"][idx],
+                        "pred_keypoints_3d": out["pred_keypoints_3d"][idx],
+                        "pred_keypoints_2d": out["pred_keypoints_2d"][idx],
+                        "pred_vertices": out["pred_vertices"][idx],
+                        "pred_cam_t": out["pred_cam_t"][idx],
+                        "pred_pose_raw": out["pred_pose_raw"][idx],
+                        "global_rot": out["global_rot"][idx],
+                        "body_pose_params": out["body_pose"][idx],
+                        "hand_pose_params": out["hand"][idx],
+                        "scale_params": out["scale"][idx],
+                        "shape_params": out["shape"][idx],
+                        "expr_params": out["face"][idx],
+                        "mask": masks[idx] if masks is not None else None,
+                        "pred_joint_coords": out["pred_joint_coords"][idx],
+                        "pred_global_rots": out["joint_global_rots"][idx],
+                        "mhr_model_params": out["mhr_model_params"][idx],
+                        "detector_metadata": detector_metadata,
+                    }
+                )
 
-            if inference_type == "full":
+            if inference_type == "full" and output_fields is None:
                 all_out[-1]["lhand_bbox"] = np.array(
                     [
                         (

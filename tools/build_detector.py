@@ -23,54 +23,129 @@ class HumanDetector:
         elif name == "sam3":
             from sam3.model_builder import build_sam3_image_model
             from sam3.model.sam3_image_processor import Sam3Processor
-            
-            self.detector = build_sam3_image_model()
+
+            shared_model = kwargs.get("shared_model")
+            self.detector = (
+                shared_model if shared_model is not None else build_sam3_image_model()
+            )
             self.processor = Sam3Processor(self.detector)
             self.detector_func = lambda detector, img, **kwargs: self.sam3_run(
                 img, **kwargs
             )
         else:
             raise NotImplementedError
+
+        self.last_detection_metadata = []
+        self.last_rejected_detections = []
         
     _sam3_debug_frame_counter = 0
 
-    def sam3_run(self, img, det_cat_id: int = 0, bbox_thr: float = 0.5, **kwargs):
+    def sam3_run(
+        self,
+        img,
+        det_cat_id: int = 0,
+        bbox_thr: float = 0.5,
+        raw_box_validator=None,
+        box_scale: float = 1.2,
+        **kwargs,
+    ):
         # switch bgr to rgb 
         img = img[:, :, ::-1].copy()
         
+        height, width = img.shape[:2]
         img = Image.fromarray(img.astype('uint8'), 'RGB')
-        # Recreate processor each frame to avoid stale internal state
+        inference_state = kwargs.pop("inference_state", None)
+        # Recreate the lightweight processor so its confidence threshold is
+        # local to this invocation. Multiple prompts may share one image state.
         from sam3.model.sam3_image_processor import Sam3Processor
         processor = Sam3Processor(self.detector, confidence_threshold=bbox_thr)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            inference_state = processor.set_image(img)
+            if inference_state is None:
+                inference_state = processor.set_image(img)
             # Prompt the model with text
             output = processor.set_text_prompt(state=inference_state, prompt=self.prompt)
 
-        # Get the masks, bounding boxes, and scores
+        # Sam3Processor has already applied bbox_thr. Keep its boxes/scores as
+        # authoritative; masks are diagnostic-only and must never truncate the
+        # detection stream if an upstream version returns a different count.
         masks, boxes, scores = output["masks"], output["boxes"], output["scores"]
-        
-        confident_idx = scores > bbox_thr
-        boxes = boxes[confident_idx].cpu().numpy()
+
+        if len(boxes) != len(scores):
+            raise RuntimeError(
+                "SAM3 returned misaligned boxes and scores: "
+                f"{len(boxes)} boxes versus {len(scores)} scores"
+            )
+
+        original_detector_indices = list(range(len(boxes)))
+        if len(masks):
+            mask_areas = (
+                masks.reshape(len(masks), -1)
+                .count_nonzero(dim=1)
+                .detach()
+                .cpu()
+                .tolist()
+            )
+        else:
+            mask_areas = []
+        boxes = boxes.detach().float().cpu().numpy()
+        scores = scores.detach().float().cpu().numpy()
+
+        self.last_detection_metadata = []
+        self.last_rejected_detections = []
         
         if len(boxes) == 0:
             return np.empty((0, 4), dtype=np.float64)
         
         # resize the box with a scale factor 1.2
-        scale = 1.2
+        scale = float(box_scale)
         enlarged_boxes = []
-        for box in boxes:
+        accepted_metadata = []
+        for detector_index, box, score in zip(
+            original_detector_indices, boxes, scores
+        ):
+            mask_area = (
+                int(mask_areas[detector_index])
+                if detector_index < len(mask_areas)
+                else None
+            )
+            accepted = True
+            reasons, metrics = [], {}
+            if raw_box_validator is not None:
+                accepted, reasons, metrics = raw_box_validator(box, width, height)
+
+            base_metadata = {
+                "detector_index": int(detector_index),
+                "detector_score": float(score),
+                "raw_bbox": np.asarray(box, dtype=np.float64).tolist(),
+                "expanded_bbox": None,
+                "mask_area_px": mask_area,
+                "geometry_metrics": metrics,
+            }
+            if not accepted:
+                self.last_rejected_detections.append(
+                    {**base_metadata, "stage": "raw_geometry", "reasons": list(reasons)}
+                )
+                continue
+
             x1, y1, x2, y2 = box
             cx = (x1 + x2) / 2
             cy = (y1 + y2) / 2
             w = (x2 - x1) * scale
             h = (y2 - y1) * scale
-            new_x1 = max(cx - w / 2, 0)
-            new_y1 = max(cy - h / 2, 0)
-            new_x2 = cx + w / 2
-            new_y2 = cy + h / 2
-            enlarged_boxes.append([new_x1, new_y1, new_x2, new_y2])
-        return np.array(enlarged_boxes)
+            new_x1 = np.clip(cx - w / 2, 0, width)
+            new_y1 = np.clip(cy - h / 2, 0, height)
+            new_x2 = np.clip(cx + w / 2, 0, width)
+            new_y2 = np.clip(cy + h / 2, 0, height)
+            expanded_box = [new_x1, new_y1, new_x2, new_y2]
+            enlarged_boxes.append(expanded_box)
+            accepted_metadata.append(
+                {**base_metadata, "expanded_bbox": [float(v) for v in expanded_box]}
+            )
+
+        self.last_detection_metadata = accepted_metadata
+        if not enlarged_boxes:
+            return np.empty((0, 4), dtype=np.float64)
+        return np.asarray(enlarged_boxes, dtype=np.float64)
 
     def run_human_detection(self, img, **kwargs):
         return self.detector_func(self.detector, img, **kwargs)

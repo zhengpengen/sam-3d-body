@@ -1211,7 +1211,7 @@ class SAM3DBody(BaseModel):
             - hand: inference with hand decoder only (only hand output)
         """
 
-        height, width = img.shape[:2]
+        width = img.shape[1]
         cam_int = batch["cam_int"].clone()
 
         if inference_type == "body":
@@ -1629,18 +1629,17 @@ class SAM3DBody(BaseModel):
             pose_output["mhr"]["pred_keypoints_3d"]
             + pose_output["mhr"]["pred_cam_t"][:, None, :]
         )
-        pred_keypoints_3d_proj[:, :, [0, 1]] *= pose_output["mhr"]["focal_length"][
-            :, None, None
-        ]
-        pred_keypoints_3d_proj[:, :, [0, 1]] = (
-            pred_keypoints_3d_proj[:, :, [0, 1]]
-            + torch.FloatTensor([width / 2, height / 2]).to(pred_keypoints_3d_proj)[
-                None, None, :
-            ]
-            * pred_keypoints_3d_proj[:, :, [2]]
-        )
-        pred_keypoints_3d_proj[:, :, :2] = (
-            pred_keypoints_3d_proj[:, :, :2] / pred_keypoints_3d_proj[:, :, [2]]
+        num_person = batch["img"].shape[1]
+        cam_int_per_person = self._flatten_person(
+            batch["cam_int"]
+            .unsqueeze(1)
+            .expand(-1, num_person, -1, -1)
+            .contiguous()
+        ).to(pred_keypoints_3d_proj)
+        pred_keypoints_3d_proj = torch.einsum(
+            "bij,bkj->bki",
+            cam_int_per_person,
+            pred_keypoints_3d_proj / pred_keypoints_3d_proj[:, :, [2]],
         )
         pose_output["mhr"]["pred_keypoints_2d"] = pred_keypoints_3d_proj[:, :, :2]
 
