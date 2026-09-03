@@ -13,7 +13,9 @@ class Dinov3Backbone(nn.Module):
         self.cfg = cfg
 
         self.encoder = torch.hub.load(
-            "facebookresearch/dinov3",
+            # Omitting the ref makes torch.hub probe GitHub for main/master
+            # even when this complete repository is cached read-only.
+            "facebookresearch/dinov3:main",
             self.name,
             source="github",
             pretrained=False,
